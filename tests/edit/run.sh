@@ -42,6 +42,12 @@ xdotool type --delay 40 'x'; xdotool key ctrl+w
 until_ eval '[ "$(wins)" = 3 ]'; ok $? "closing with changes asks first"
 xdotool key Escape; sleep 0.8
 [ "$(wins)" = 2 ]; ok $? "and Esc keeps the window"
+# a NUL far into a file (the text buffer would cut it there, and a save would lose the rest)
+{ head -c 9000 /dev/zero | tr '\0' a; printf '\0\nlast line\n'; } >"$WORK/nul.txt"; cp "$WORK/nul.txt" "$WORK/nul.orig"
+lumen-edit "$WORK/nul.txt" 2>>"$WORK/err" &
+until_ eval '[ "$(wins)" = 4 ]'; ok $? "a file with a NUL past the first 8 KiB is refused with an error"
+xdotool key Escape; sleep 0.8; xdotool mousemove 500 300 click 1; xdotool type --delay 40 'x'; xdotool key ctrl+s; sleep 0.8
+cmp -s "$WORK/nul.txt" "$WORK/nul.orig"; ok $? "and Ctrl+S leaves it whole"
 ! grep -E 'Traceback|Error|CRITICAL' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"
 [ "$fails" = 0 ]
