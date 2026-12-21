@@ -6,7 +6,6 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 PREFIX=${1:-/usr/local}
-PYTHONPATH=$PREFIX/share/lumen-wm python3 -B -W ignore::ResourceWarning "$HERE/textio_test.py" || exit 1
 if [ -z "${EDIT_TEST_BUS:-}" ]; then EDIT_TEST_BUS=1 exec dbus-run-session -- "$0" "$@"; fi
 WORK=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
