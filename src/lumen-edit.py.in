@@ -134,10 +134,11 @@ class Window(Gtk.ApplicationWindow):
             if os.path.exists(path):
                 if os.path.getsize(path) > MAX:
                     raise OSError(_("The file is too big."))
-                with open(path, "rb") as f:
-                    if b"\0" in f.read(8192):
-                        raise OSError(_("It is not a text file."))
-                text, self.encoding, self.newline, self.bom = tio.read_text(path)
+                text, encoding, newline, bom = tio.read_text(path)
+                # the text buffer stops at a NUL, and a save would lose all that follows it
+                if "\0" in text:
+                    raise OSError(_("It is not a text file."))
+                self.encoding, self.newline, self.bom = encoding, newline, bom
             else:
                 text = ""       # a name that is not there yet: the file is made when it is saved
         except OSError as e:
