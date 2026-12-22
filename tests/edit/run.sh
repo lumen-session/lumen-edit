@@ -48,6 +48,25 @@ lumen-edit "$WORK/nul.txt" 2>>"$WORK/err" &
 until_ eval '[ "$(wins)" = 4 ]'; ok $? "a file with a NUL past the first 8 KiB is refused with an error"
 xdotool key Escape; sleep 0.8; xdotool mousemove 500 300 click 1; xdotool type --delay 40 'x'; xdotool key ctrl+s; sleep 0.8
 cmp -s "$WORK/nul.txt" "$WORK/nul.orig"; ok $? "and Ctrl+S leaves it whole"
+
+# a file another program changed since it was opened is not written over without asking
+xdotool key Escape; sleep 0.8          # the Save As the refused window asked for
+N=$(wins)
+printf 'mine\n' >"$WORK/ext.txt"
+lumen-edit "$WORK/ext.txt" 2>>"$WORK/err" &
+until_ eval '[ "$(wins)" = $((N + 1)) ]'; sleep 1; E=$(xdotool search --onlyvisible --name '^ext.txt$' | head -1)
+xdotool windowactivate --sync "$E"; xdotool mousemove 500 300 click 1; xdotool key ctrl+End; xdotool type --delay 40 'x'
+printf 'theirs, newer\n' >"$WORK/ext.txt"
+xdotool key ctrl+s
+until_ eval '[ "$(wins)" = $((N + 2)) ]'; ok $? "a file changed by another program: saving asks first"
+[ "$(cat "$WORK/ext.txt")" = "theirs, newer" ]; ok $? "and has not written over it"
+xdotool key Return; sleep 0.8
+[ "$(wins)" = $((N + 1)) ] && [ "$(cat "$WORK/ext.txt")" = "theirs, newer" ]; ok $? "Enter does not overwrite"
+xdotool key ctrl+s; until_ eval '[ "$(wins)" = $((N + 2)) ]'
+xdotool key alt+s
+until_ grep -q '^x$' "$WORK/ext.txt"; ok $? "choosing to overwrite saves what is in the window"
+sleep 0.5; xdotool type --delay 40 'y'; xdotool key ctrl+s
+until_ grep -q '^xy$' "$WORK/ext.txt"; ok $? "and the next save does not ask"
 ! grep -E 'Traceback|Error|CRITICAL' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"
 [ "$fails" = 0 ]

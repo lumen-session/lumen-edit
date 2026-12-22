@@ -4,7 +4,7 @@
 Ctrl+O opens, Ctrl+S saves, Ctrl+Shift+S saves as, Ctrl+N opens another window, Ctrl+F looks for text, Ctrl+H replaces
 it, Ctrl+L goes to a line, Ctrl+W closes. The encoding, the line ends and the mode of a file are kept. Needs Python's
 GObject introspection, GTK 3 and GtkSourceView 4 (gir1.2-gtksource-4)."""
-import gettext, os, sys
+import gettext, hashlib, os, sys
 
 sys.path.insert(0, "@pkgdatadir@")
 import gi
@@ -41,6 +41,15 @@ def dark(colour):
     return 0.299 * c.red + 0.587 * c.green + 0.114 * c.blue < 0.5
 
 
+def on_disk(path):
+    """What the file holds now, to tell whether another program changed it; None if it can't be read."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).digest()
+    except OSError:
+        return None
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, path=None, line=None):
         super().__init__(application=app, icon_name="accessories-text-editor")
@@ -48,6 +57,7 @@ class Window(Gtk.ApplicationWindow):
         self.set_default_size(860, 620)
         self.get_style_context().add_class("edit")
         self.path, self.encoding, self.newline, self.bom = None, "utf-8", "\n", False
+        self.disk = None            # the file as it was last read or written here
         self.zoom = 1.0
         self.buffer = GtkSource.Buffer()
         self.view = GtkSource.View(buffer=self.buffer, show_line_numbers=True, highlight_current_line=True,
@@ -134,18 +144,19 @@ class Window(Gtk.ApplicationWindow):
             if os.path.exists(path):
                 if os.path.getsize(path) > MAX:
                     raise OSError(_("The file is too big."))
+                disk = on_disk(path)
                 text, encoding, newline, bom = tio.read_text(path)
                 # the text buffer stops at a NUL, and a save would lose all that follows it
                 if "\0" in text:
                     raise OSError(_("It is not a text file."))
                 self.encoding, self.newline, self.bom = encoding, newline, bom
             else:
-                text = ""       # a name that is not there yet: the file is made when it is saved
+                disk, text = None, ""       # a name that is not there yet: the file is made when it is saved
         except OSError as e:
             self._error(_("“%(name)s” could not be opened: %(why)s") % {"name": os.path.basename(path),
                                                                          "why": e.strerror or str(e)})
             return False
-        self.path = path
+        self.path, self.disk = path, disk
         self.buffer.begin_not_undoable_action()
         self.buffer.set_text(text)
         self.buffer.end_not_undoable_action()
@@ -165,14 +176,29 @@ class Window(Gtk.ApplicationWindow):
         if self.path is None:
             return self.save_as()
         text = self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), True)
+        if on_disk(self.path) not in (None, self.disk) and not self._overwrite():
+            return False
         try:
             self.encoding = tio.write_text(self.path, text, self.encoding, self.newline, self.bom)
         except OSError as e:
             self._error(_("It could not be saved: %s") % (e.strerror or str(e)))
             return False
+        self.disk = on_disk(self.path)
         self.buffer.set_modified(False)
         self._status()
         return True
+
+    def _overwrite(self):
+        """Asked before writing over what another program saved since the file was read."""
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                              text=_("“%s” was changed by another program.") % os.path.basename(self.path),
+                              secondary_text=_("Saving would replace those changes with what is in this window."))
+        d.add_button(_("Cancel"), Gtk.ResponseType.CANCEL)
+        d.add_button(_("_Overwrite"), Gtk.ResponseType.ACCEPT).set_use_underline(True)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        answer = d.run()
+        d.destroy()
+        return answer == Gtk.ResponseType.ACCEPT
 
     def save_as(self):
         d = Gtk.FileChooserNative.new(_("Save As"), self, Gtk.FileChooserAction.SAVE, _("_Save"), _("_Cancel"))
@@ -184,7 +210,7 @@ class Window(Gtk.ApplicationWindow):
         d.destroy()
         if answer != Gtk.ResponseType.ACCEPT or not name:
             return False
-        self.path = name
+        self.path, self.disk = name, on_disk(name)    # the chooser asked before replacing it
         ok = self.save()
         self._title()
         return ok
