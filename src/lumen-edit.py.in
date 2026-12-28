@@ -15,6 +15,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, GtkSource, Pango
 
 import lumen_store as store
 import lumen_textio as tio
+from lumen_busy import Spin, apart, pressed
 from lumen_theme import theme
 
 _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
@@ -33,6 +34,10 @@ ACCELS = {"win.open": ["<Control>o"], "win.save": ["<Control>s"], "win.save-as":
           "win.zoom-out": ["<Control>minus", "<Control>KP_Subtract"], "win.zoom-reset": ["<Control>0"],
           "app.new": ["<Control>n"], "app.quit": ["<Control>q"]}
 MAX = 50 * 1024 * 1024
+BOTTOM = 6              # the view's room under the last line, in pixels
+BIG = 500_000           # bytes or characters: what takes long enough to say so
+PAINT = 60              # ms: a frame or two, for what was said to be on the screen before the window is held
+AHEAD = Gdk.PRIORITY_REDRAW + 1     # after what is drawn, and not after GTK has measured a big text, seconds later
 
 
 def dark(colour):
@@ -50,6 +55,20 @@ def on_disk(path):
         return None
 
 
+def read(path):
+    """(what on_disk() says, text, encoding, newline, byte order mark) of a file; OSError if it is not one to edit."""
+    if not os.path.exists(path):        # a name that is not there yet: the file is made when it is saved
+        return None, "", "utf-8", "\n", False
+    if os.path.getsize(path) > MAX:
+        raise OSError(_("The file is too big."))
+    disk = on_disk(path)
+    text, encoding, newline, bom = tio.read_text(path)
+    # the text buffer stops at a NUL, and a save would lose all that follows it
+    if "\0" in text:
+        raise OSError(_("It is not a text file."))
+    return disk, text, encoding, newline, bom
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, path=None, line=None):
         super().__init__(application=app, icon_name="accessories-text-editor")
@@ -58,19 +77,20 @@ class Window(Gtk.ApplicationWindow):
         self.get_style_context().add_class("edit")
         self.path, self.encoding, self.newline, self.bom = None, "utf-8", "\n", False
         self.disk = None            # the file as it was last read or written here
+        self.loading, self.said, self.closed = None, None, False    # the file being read; what the status line says
         self.zoom = 1.0
         self.buffer = GtkSource.Buffer()
         self.view = GtkSource.View(buffer=self.buffer, show_line_numbers=True, highlight_current_line=True,
                                    auto_indent=True, insert_spaces_instead_of_tabs=True, tab_width=4,
                                    indent_width=4, smart_home_end=GtkSource.SmartHomeEndType.BEFORE,
-                                   monospace=True, bottom_margin=6, top_margin=6, left_margin=6)
+                                   monospace=True, bottom_margin=BOTTOM, top_margin=6, left_margin=6)
         manager = GtkSource.StyleSchemeManager.get_default()
         scheme = manager.get_scheme("solarized-dark" if dark(app.colours["bg"]) else "classic")
         if scheme is not None:
             self.buffer.set_style_scheme(scheme)
         self._font()
         self.buffer.connect("modified-changed", lambda *_: self._title())
-        self.buffer.connect("notify::cursor-position", lambda *_: self._status())
+        self.buffer.connect("notify::cursor-position", lambda *_: self._say(None))
         self.header = Gtk.HeaderBar(show_close_button=True)
         self.set_titlebar(self.header)
         for icon, tip, action in (("document-open-symbolic", _("Open"), "win.open"),
@@ -87,6 +107,8 @@ class Window(Gtk.ApplicationWindow):
         more = Gtk.MenuButton(menu_model=menu, image=Gtk.Image.new_from_icon_name("open-menu-symbolic",
                                                                                   Gtk.IconSize.BUTTON))
         self.header.pack_end(more)
+        self.spinner = Gtk.Spinner(no_show_all=True)
+        self.header.pack_end(self.spinner)
         # looking for and replacing
         self.settings = GtkSource.SearchSettings(wrap_around=True)
         self.search = GtkSource.SearchContext(buffer=self.buffer, settings=self.settings)
@@ -103,13 +125,14 @@ class Window(Gtk.ApplicationWindow):
             b.connect("clicked", callback)
             row.pack_start(b, False, False, 0)
         row.pack_start(self.replace_entry, False, False, 6)
-        for text, callback in ((_("Replace"), lambda *_: self._replace_one()), (_("All"), lambda *_: self._replace_all())):
+        for text, callback in ((_("Replace"), lambda *_: self._replace_one()), (_("All"), self._replace_all)):
             b = Gtk.Button(label=text)
             b.connect("clicked", callback)
             row.pack_start(b, False, False, 0)
         self.bar = Gtk.SearchBar()
         self.bar.add(row)
         self.bar.connect_entry(self.find_entry)
+        self.bar.connect("notify::search-mode-enabled", lambda *_: self._say(None))
         scroll = Gtk.ScrolledWindow()
         scroll.add(self.view)
         self.status = Gtk.Label(xalign=0)
@@ -121,6 +144,7 @@ class Window(Gtk.ApplicationWindow):
         self.add(box)
         self._actions()
         self.connect("delete-event", self._delete)
+        self.connect("destroy", lambda *_: setattr(self, "closed", True))
         self.show_all()
         if path:
             self.load(path, line)
@@ -139,24 +163,55 @@ class Window(Gtk.ApplicationWindow):
         self.view.override_font(desc)
 
     def load(self, path, line=None):
+        """Shows a file; a big one is read apart, with a sign that it is on its way."""
         path = os.path.abspath(path)
         try:
-            if os.path.exists(path):
-                if os.path.getsize(path) > MAX:
-                    raise OSError(_("The file is too big."))
-                disk = on_disk(path)
-                text, encoding, newline, bom = tio.read_text(path)
-                # the text buffer stops at a NUL, and a save would lose all that follows it
-                if "\0" in text:
-                    raise OSError(_("It is not a text file."))
-                self.encoding, self.newline, self.bom = encoding, newline, bom
-            else:
-                disk, text = None, ""       # a name that is not there yet: the file is made when it is saved
+            if not os.path.exists(path) or os.path.getsize(path) <= BIG:
+                self._show(path, line, *read(path))
+                return
         except OSError as e:
-            self._error(_("“%(name)s” could not be opened: %(why)s") % {"name": os.path.basename(path),
-                                                                         "why": e.strerror or str(e)})
-            return False
+            self._unread(path, e)
+            return
+        self._wait(path)
+
+        def work():
+            try:
+                answer = (read(path), None)
+            except Exception as e:      # done() tells it
+                answer = (None, e)
+            GLib.idle_add(done, *answer, priority=AHEAD)
+
+        def done(got, error):
+            if self.closed:
+                return
+            self._wait(None)
+            if error:
+                self._unread(path, error)
+            else:
+                self._show(path, line, *got)
+        GLib.timeout_add(PAINT, lambda: apart(work), priority=AHEAD)
+
+    def _wait(self, path):
+        """While a file is read there is nothing to write in, nor to save."""
+        self.loading = path
+        self.view.set_editable(path is None)
+        for name in ("save", "save-as"):
+            self.lookup_action(name).set_enabled(path is None)
+        self.spinner.set_property("active", path is not None)
+        self.spinner.set_visible(path is not None)
+        self._title()
+        self._say(None)
+
+    def _unread(self, path, e):
+        self._error(_("“%(name)s” could not be opened: %(why)s") % {
+            "name": os.path.basename(path), "why": getattr(e, "strerror", None) or str(e)})
+
+    def _show(self, path, line, disk, text, encoding, newline, bom):
+        self.encoding, self.newline, self.bom = encoding, newline, bom
         self.path, self.disk = path, disk
+        # with room under it GTK measures all of a new text at once: seconds with some megabytes
+        self.view.set_bottom_margin(0)
+        GLib.idle_add(self.view.set_bottom_margin, BOTTOM)
         self.buffer.begin_not_undoable_action()
         self.buffer.set_text(text)
         self.buffer.end_not_undoable_action()
@@ -170,7 +225,6 @@ class Window(Gtk.ApplicationWindow):
         self.view.scroll_to_iter(start, 0.1, False, 0, 0)
         self._title()
         self._status()
-        return True
 
     def save(self):
         if self.path is None:
@@ -254,11 +308,20 @@ class Window(Gtk.ApplicationWindow):
     # ---- the window
 
     def _title(self):
-        name = os.path.basename(self.path) if self.path else _("Untitled")
+        path = self.path or self.loading
+        name = os.path.basename(path) if path else _("Untitled")
         self.set_title(("• " if self.buffer.get_modified() else "") + name)
-        self.header.set_subtitle(os.path.dirname(self.path) if self.path else "")
+        self.header.set_subtitle(os.path.dirname(path) if path else "")
+
+    def _say(self, words):
+        """In the status line, until the cursor moves."""
+        self.said = words
+        self._status()
 
     def _status(self):
+        if self.loading or self.said:
+            self.status.set_text(_("Opening…") if self.loading else self.said)
+            return
         it = self.buffer.get_iter_at_mark(self.buffer.get_insert())
         self.status.set_text("%s %d, %s %d      %s      %s" % (_("Line"), it.get_line() + 1, _("Column"),
                                                                it.get_line_offset() + 1, self.encoding.upper(),
@@ -304,6 +367,7 @@ class Window(Gtk.ApplicationWindow):
 
     def _next(self, forward, from_start=False):
         if not self.settings.get_search_text():
+            self._say(None)
             return
         if from_start and self.buffer.get_selection_bounds():
             start = self.buffer.get_selection_bounds()[0]
@@ -311,25 +375,42 @@ class Window(Gtk.ApplicationWindow):
             bounds = self.buffer.get_selection_bounds()
             start = (bounds[1] if forward else bounds[0]) if bounds else self.buffer.get_iter_at_mark(
                 self.buffer.get_insert())
-        found = (self.search.forward2 if forward else self.search.backward2)(start)
+        found = (self.search.forward if forward else self.search.backward)(start)
         if found[0]:
             self.buffer.select_range(found[1], found[2])
             self.view.scroll_to_iter(found[1], 0.1, False, 0, 0)
+        self._say(None if found[0] else _("Not found"))
 
     def _replace_one(self):
         bounds = self.buffer.get_selection_bounds()
-        if bounds:
+        if bounds and self.settings.get_search_text():
             try:
-                self.search.replace2(bounds[0], bounds[1], self.replace_entry.get_text(), -1)
-            except GLib.Error:
-                pass
+                self.search.replace(bounds[0], bounds[1], self.replace_entry.get_text(), -1)
+            except GLib.Error as e:
+                self._error(e.message)
+                return
         self._next(True)
 
-    def _replace_all(self):
-        try:
-            self.search.replace_all(self.replace_entry.get_text(), -1)
-        except GLib.Error:
-            pass
+    def _replace_all(self, button):
+        if not self.settings.get_search_text():
+            return
+        spin = Spin(button, 0) if self.buffer.get_char_count() > BIG else None
+
+        def work():
+            if self.closed:
+                return
+            try:
+                n = self.search.replace_all(self.replace_entry.get_text(), -1)
+                self._say(_("Replaced: %d") % n if n else _("Not found"))
+            except GLib.Error as e:
+                self._error(e.message)
+            finally:
+                if spin:
+                    spin.stop()
+        if spin:
+            GLib.timeout_add(PAINT, work, priority=AHEAD)
+        else:
+            work()
 
     def _goto(self):
         d = Gtk.Dialog(title=_("Go to Line"), transient_for=self, modal=True)
@@ -356,7 +437,7 @@ class Edit(Gtk.Application):
         Gtk.Application.do_startup(self)
         self.colours = theme()
         css = Gtk.CssProvider()
-        css.load_from_data((CSS % self.colours).encode())
+        css.load_from_data((CSS % self.colours + pressed(".edit")).encode())
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         for name, callback in (("new", lambda *_: self.window()), ("quit", lambda *_: self._quit())):
             a = Gio.SimpleAction.new(name, None)
@@ -378,7 +459,7 @@ class Edit(Gtk.Application):
         """The window that has the file, or a new one."""
         path = os.path.abspath(path)
         for w in self.get_windows():
-            if isinstance(w, Window) and w.path == path:
+            if isinstance(w, Window) and path in (w.path, w.loading):
                 w.present()
                 return w
         return self.window(path, line)

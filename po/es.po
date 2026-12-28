@@ -126,3 +126,12 @@ msgstr "Guardar reemplazaría esos cambios con lo que hay en esta ventana."
 
 msgid "_Overwrite"
 msgstr "_Sobrescribir"
+
+msgid "Opening…"
+msgstr "Abriendo…"
+
+msgid "Not found"
+msgstr "No se encontró"
+
+msgid "Replaced: %d"
+msgstr "Reemplazos: %d"
